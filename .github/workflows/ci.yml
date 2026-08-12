@@ -1,0 +1,129 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { cc: gcc-13, cxx: g++-13 }
+          - { cc: clang, cxx: clang++ }
+    env:
+      CC: ${{ matrix.compiler.cc }}
+      CXX: ${{ matrix.compiler.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # execution-algo-lab reuses itch-orderbook's ITCH decode headers directly
+      # (see include/exsim/replay/feed.hpp) rather than vendoring them.
+      - name: Check out itch-orderbook (sibling dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: Other-Now/itch-orderbook
+          path: itch-orderbook-sibling
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake catch2 libbenchmark-dev
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEXSIM_WERROR=ON \
+                -DITCH_ORDERBOOK_DIR="$GITHUB_WORKSPACE/itch-orderbook-sibling"
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke-run every algo against the committed synthetic sample
+        run: |
+          for algo in twap vwap vwap-forecast pov ls ac; do
+            ./build/exsim_run data/sample.NASDAQ_ITCH50 --algo "$algo" --qty 5000
+          done
+
+      - name: Run the experiment drivers (frontier + size/participation/signal sweeps)
+        run: |
+          mkdir -p results
+          ./build/exsim_frontier data/sample.NASDAQ_ITCH50 results/frontier.csv results/frontier_overlay.csv
+          ./build/exsim_experiments data/sample.NASDAQ_ITCH50 results
+
+      # The LOBSTER studies need data/lobster/, which is not redistributed here
+      # (see tools/fetch_lobster.py). They must still exit 0 without it, so that
+      # a clone with no data never sees a crash -- that's what this asserts.
+      - name: Real-data studies degrade cleanly without the LOBSTER download
+        run: |
+          ./build/exsim_calibrate_impact data/lobster results
+          ./build/exsim_signal_study data/lobster results
+          ./build/exsim_tca_panel data/lobster results
+
+  # The sim's replay path maps the whole file, which needs the Win32 API rather
+  # than <sys/mman.h> -- see include/exsim/replay/mapped_file.hpp. This job is
+  # what keeps that second path honest.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out itch-orderbook (sibling dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: Other-Now/itch-orderbook
+          path: itch-orderbook-sibling
+
+      # No system Catch2 on the Windows image; CMake fetches it (EXSIM_FETCH_CATCH2).
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEXSIM_WERROR=ON
+          -DITCH_ORDERBOOK_DIR="${{ github.workspace }}/itch-orderbook-sibling"
+
+      - name: Build
+        run: cmake --build build --config Release -j
+
+      - name: Test
+        run: ctest --test-dir build --build-config Release --output-on-failure
+
+      - name: Smoke-run every algo against the committed synthetic sample
+        shell: bash
+        run: |
+          for algo in twap vwap pov ac ls; do
+            ./build/Release/exsim_run.exe data/sample.NASDAQ_ITCH50 --algo "$algo" --qty 5000
+          done
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out itch-orderbook (sibling dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: Other-Now/itch-orderbook
+          path: itch-orderbook-sibling
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake catch2 libbenchmark-dev
+
+      - name: Configure (ASan + UBSan)
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DEXSIM_ASAN=ON \
+                -DITCH_ORDERBOOK_DIR="$GITHUB_WORKSPACE/itch-orderbook-sibling"
+
+      - name: Build
+        run: cmake --build build-asan -j
+
+      - name: Test under sanitizers
+        run: ctest --test-dir build-asan --output-on-failure
+
+      - name: Smoke-run under sanitizers
+        run: ./build-asan/exsim_run data/sample.NASDAQ_ITCH50 --algo ac --qty 5000

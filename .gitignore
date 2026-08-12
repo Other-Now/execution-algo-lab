@@ -1,0 +1,10 @@
+build/
+build_asan/
+*.o
+.DS_Store
+data/*.NASDAQ_ITCH50
+!data/sample.NASDAQ_ITCH50
+# LOBSTER sample: fetched by tools/fetch_lobster.py, never redistributed here.
+data/lobster/
+py/__pycache__/
+py/.venv/
